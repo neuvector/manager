@@ -49,6 +49,19 @@
       {{ 'service.SWITCH_MODE' | translate }}
     </button>
     <button
+      *ngIf="
+        isWriteGroupAuthorized &&
+        source === navSource['SELF'] &&
+        removableGroups.length > 0
+      "
+      (click)="openBatchDeleteDialog()"
+      class="d-flex align-items-center justify-content-start px-2 me-2"
+      id="groups-batch-delete"
+      mat-stroked-button>
+      <em class="eos-icons">delete</em>
+      {{ 'group.BATCH_REMOVE' | translate }} ({{ removableGroups.length }})
+    </button>
+    <button
       *ngIf="isWriteGroupAuthorized"
       (click)="openAddGroupModal()"
       class="d-flex align-items-center justify-content-start px-2 me-2"

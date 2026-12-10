@@ -28,8 +28,8 @@ import {
 import { TranslateService } from '@ngx-translate/core';
 import { saveAs } from 'file-saver';
 import { ActivatedRoute } from '@angular/router';
-import { Observable } from 'rxjs';
-import { switchMap } from 'rxjs/operators';
+import { Observable, from, of } from 'rxjs';
+import { catchError, map, mergeMap, switchMap, toArray } from 'rxjs/operators';
 import { NotificationService } from '@services/notification.service';
 import { ServiceModeService } from '@services/service-mode.service';
 import { serviceToGroup } from '@common/utils/common.utils';
@@ -40,6 +40,7 @@ import { TitleCasePipe } from '@angular/common';
 import { GlobalVariable } from '@common/variables/global.variable';
 import { FederatedConfigurationService } from '@services/federated-configuration.service';
 import { ImportFileModalComponent } from '@components/ui/import-file-modal/import-file-modal.component';
+import { ConfirmDialogComponent } from '@components/ui/confirm-dialog/confirm-dialog.component';
 import * as $ from 'jquery';
 
 @Component({
@@ -69,6 +70,7 @@ export class GroupsComponent implements OnInit, OnDestroy {
   filtered: boolean = false;
   filteredCount!: number;
   selectedGroups: Array<Group> = [];
+  removableGroups: Array<Group> = [];
   context = { componentParent: this };
   hasModeCapGroups: boolean = false;
   hasScoredCapGroups: boolean = false;
@@ -150,6 +152,9 @@ export class GroupsComponent implements OnInit, OnDestroy {
         this.highlightDisplayedGroup();
         this.selectedGroup.emit(
           this.selectedGroups.length > 0 ? this.selectedGroups[0] : null
+        );
+        this.removableGroups = this.selectedGroups.filter(group =>
+          this.isUnusedLearnedGroup(group)
         );
         this.hasModeCapGroups = this.selectedGroups.some(
           group => group.cap_change_mode
@@ -382,6 +387,101 @@ export class GroupsComponent implements OnInit, OnDestroy {
       }
     );
   };
+
+  // A group may be batch-removed only when it is a learned (auto-created)
+  // group that currently has no members. Custom, CRD, federated and reserved
+  // groups are never eligible, mirroring the controller's unused-group aging.
+  isUnusedLearnedGroup = (group: Group | null | undefined): boolean => {
+    return (
+      !!group &&
+      group.cfg_type === GlobalConstant.CFG_TYPE.LEARNED &&
+      !group.reserved &&
+      group.kind !== MapConstant.GROUP_KIND.IP_SERVICE &&
+      Array.isArray(group.members) &&
+      group.members.length === 0
+    );
+  };
+
+  openBatchDeleteDialog = () => {
+    const targets = this.removableGroups.map(group => group.name);
+    if (targets.length === 0) return;
+    const skipped = this.selectedGroups.length - targets.length;
+    const hasRules = this.removableGroups.some(
+      group =>
+        (group.policy_rules?.length || 0) > 0 ||
+        (group.response_rules?.length || 0) > 0
+    );
+    let message = `${this.translate.instant(
+      'group.BATCH_REMOVE_CONFIRM'
+    )} (${targets.length}): ${targets.join(', ')}`;
+    let supplemental = '';
+    if (skipped > 0) {
+      supplemental += `${this.translate.instant(
+        'group.BATCH_REMOVE_SKIPPED'
+      )}: ${skipped}. `;
+    }
+    if (hasRules) {
+      supplemental += this.translate.instant('group.HAS_RULES_WARNING');
+    }
+    const dialogRef = this.dialog.open(ConfirmDialogComponent, {
+      maxWidth: '700px',
+      data: { message, supplemental },
+    });
+    dialogRef.componentInstance.confirm
+      .pipe(switchMap(() => this.removeUnusedGroups(targets)))
+      .subscribe(results => {
+        const removed = results.filter(r => r.status === 'removed').length;
+        const skippedNow = results.filter(r => r.status === 'skipped');
+        const failed = results.filter(r => r.status === 'failed');
+        let summary = `${this.translate.instant(
+          'group.BATCH_REMOVE_RESULT'
+        )}: ${removed}`;
+        if (skippedNow.length > 0) {
+          summary += `, ${this.translate.instant(
+            'group.BATCH_REMOVE_SKIPPED'
+          )}: ${skippedNow.map(r => r.name).join(', ')}`;
+        }
+        if (failed.length > 0) {
+          this.notificationService.openError(
+            failed[0].error,
+            `${summary}, ${this.translate.instant(
+              'group.BATCH_REMOVE_FAILED'
+            )}: ${failed.map(r => r.name).join(', ')}`
+          );
+        } else {
+          this.notificationService.open(summary);
+        }
+        dialogRef.componentInstance.onCancel();
+        dialogRef.componentInstance.loading = false;
+        this.selectedGroups = [];
+        this.removableGroups = [];
+        setTimeout(() => this.getGroups(), 2000);
+      });
+  };
+
+  // Re-reads each group right before deleting it, so a group that gained
+  // members since the list was loaded (or whose state cannot be confirmed) is
+  // skipped rather than removed.
+  private removeUnusedGroups = (names: string[]) =>
+    from(names).pipe(
+      mergeMap(
+        name =>
+          this.groupsService.getGroupInfo(name).pipe(
+            switchMap(fresh =>
+              this.isUnusedLearnedGroup(fresh)
+                ? this.groupsService
+                    .removeGroupData(name)
+                    .pipe(map(() => ({ name, status: 'removed', error: null })))
+                : of({ name, status: 'skipped', error: null })
+            ),
+            catchError(error =>
+              of({ name, status: 'failed', error: error?.error })
+            )
+          ),
+        4
+      ),
+      toArray()
+    );
 
   openSwitchModeModal = () => {
     const switchModeDialogRef = this.dialog.open(SwitchModeModalComponent, {
